@@ -448,7 +448,9 @@ int main(int argc, char** argv) {
     XINPUT_STATE unclassified{};
     unclassified.Gamepad.wButtons = XINPUT_GAMEPAD_Y;
     observe_native_controller(2, unclassified);
-    const bool fallback_clears_family = active_controller_family() == ControllerFamily::Unknown;
+    const ControllerPromptState fallback = active_controller_prompt();
+    const bool fallback_shows_xinput = fallback.family == ControllerFamily::Xbox &&
+                                      fallback.pressed == XINPUT_GAMEPAD_Y;
     const bool switching_back = covers_both && SDL_SetJoystickVirtualButton(xb_pad, SDL_GAMEPAD_BUTTON_SOUTH, false) &&
         controller_state(1, &state) == ERROR_SUCCESS && press_south(xb_pad, 1, ControllerFamily::Xbox);
     SDL_CloseJoystick(ps_pad);
@@ -467,7 +469,7 @@ int main(int argc, char** argv) {
         controller_vibration(0, &unavailable) == ERROR_NOT_SUPPORTED;
     if (new_pad) SDL_CloseJoystick(new_pad);
     if (replacement) SDL_DetachVirtualJoystick(replacement);
-    if (!covers_both || !rumble || !unavailable_rumble || !ignores_drift || !fallback_clears_family ||
+    if (!covers_both || !rumble || !unavailable_rumble || !ignores_drift || !fallback_shows_xinput ||
         !switching_back || !unplugged || !rebound ||
         controller_state(3, &state) != ERROR_NOT_FOUND ||
         prompt_button(0x718b3bfd74451ca5ull) != PromptButton::Apply ||

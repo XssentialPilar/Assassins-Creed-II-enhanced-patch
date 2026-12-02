@@ -5,6 +5,10 @@
 
 namespace {
 
+__attribute__((naked)) void return_regroup_delay() {
+    __asm__ volatile("ret");
+}
+
 float observed_fov;
 
 const char* test_clip_names[] = {"/HUD_Controls", "/HUD_Money", "/HUD_Equipment",
@@ -321,7 +325,64 @@ int main() {
     if (wait_ms != 9) {
         return 9;
     }
+    constexpr float stock_step = 1.f / 60.f;
+    for (const unsigned fps : {60u, 90u, 120u, 144u, 180u, 240u}) {
+        double seconds = 0;
+        for (unsigned frame = 0; frame < fps; ++frame) {
+            seconds += corrected_physics_delta(1.f / fps, stock_step, fps > 60);
+        }
+        if (std::abs(seconds - 1.0) > 0.00001) {
+            return 11;
+        }
+    }
+    if (corrected_physics_delta(.1f, stock_step, true) != .05f ||
+        corrected_physics_delta(-.01f, stock_step, true) != stock_step ||
+        corrected_physics_delta(0.f, stock_step, true) != stock_step ||
+        corrected_physics_delta(std::nanf(""), stock_step, true) != stock_step ||
+        corrected_physics_delta(.006f, stock_step, false) != stock_step) {
+        return 12;
+    }
+    std::puts("Havok step preserves one second at 60, 90, 120, 144, 180 and 240 FPS");
+    const double ref_retention = .85;
+    for (const unsigned fps : {60u, 90u, 120u, 144u, 180u, 240u}) {
+        const float delta = 1.f / fps;
+        const double step = secondary_step(delta, true);
+        const double retained = hinge_retention(ref_retention, delta, true);
+        const double deformable_retained = 1.0 - deformable_damping(.15f, step);
+        if (std::abs(step * fps - secondary_physics_step * 60) > .00001 ||
+            std::abs(std::pow(retained, fps / 60.0) - ref_retention) > .000001 ||
+            std::abs(std::pow(deformable_retained, fps / 60.0) - ref_retention) > .000001) return 17;
+    }
+    if (secondary_step(std::nanf(""), true) != secondary_physics_step ||
+        secondary_step(.004f, false) != secondary_physics_step ||
+        secondary_step(.1f, true) != secondary_physics_step ||
+        hinge_retention(0., .004f, true) != 0. ||
+        hinge_retention(.85, .004f, false) != .85) return 18;
+    std::puts("Deformable solver time and hinge retention preserve the 60 FPS calibration");
+    physics_step_installed = true;
+    GameplayFramePacer pacer;
+    pacer.reset(180, D3DPRESENT_INTERVAL_IMMEDIATE, 0, 0);
+    pacer.wait();
+    const auto start = counter();
+    for (int frame = 0; frame < 6; ++frame) pacer.wait();
+    const auto elapsed = microseconds(counter() - start);
+    if (elapsed < 98000 || elapsed > 400000) return 14;
+    Sleep(50);
+    pacer.wait();
+    const auto after_stall = counter();
+    pacer.wait();
+    if (microseconds(counter() - after_stall) < 16000) return 15;
+    pacer.reset(60, D3DPRESENT_INTERVAL_ONE, 0, 0);
+    std::puts("Gameplay pacing preserves a 60 FPS budget, including after a stall");
 #endif
+    ac2_fight_regroup_resume = reinterpret_cast<std::uintptr_t>(return_regroup_delay);
+    if (reinterpret_cast<float (*)()>(ac2_fight_regroup_delay)() != 1.5f ||
+        ac2_fight_regroups.exchange(0) != 1) {
+        return 13;
+    }
+    ac2_npc_reaction_seconds = 4.f;
+    if (reinterpret_cast<float (*)()>(ac2_npc_reaction_delay)() != 4.f ||
+        ac2_npc_reaction_starts.exchange(0) != 1) return 16;
     std::puts("Camera, HUD, world markers, and popup geometry verified for all 17 requested formats and 16:9");
     return 0;
 }

@@ -31,8 +31,12 @@
 #include "d3d9_video_fit.h"
 #endif
 #ifdef AC2_CONTROLLER_PROMPTS
+#include <mutex>
 #include "controller_prompts.h"
 #include "keyboard_prompts.h"
+#ifdef AC2_COOP
+#include "coop_lobby.h"
+#endif
 #endif
 
 
@@ -187,14 +191,23 @@ extern "C" {
 [[maybe_unused]] __attribute__((used)) std::uintptr_t ac2_hud_layout_resume;
 [[maybe_unused]] __attribute__((used)) std::uintptr_t ac2_minimap_clip_resume;
 [[maybe_unused]] __attribute__((used)) std::uintptr_t ac2_set_marker_position;
+[[maybe_unused]] __attribute__((used)) std::uintptr_t ac2_fight_regroup_resume;
+extern __attribute__((used)) const float ac2_fight_regroup_seconds = 1.5f;
+__attribute__((used)) std::atomic<DWORD> ac2_fight_regroups{0};
+__attribute__((used)) float ac2_npc_reaction_seconds = 5.f;
+__attribute__((used)) std::atomic<DWORD> ac2_npc_reaction_starts{0};
+__attribute__((used)) double ac2_avoidance_padding = 1.0;
+__attribute__((used)) std::atomic<DWORD> ac2_avoidance_agent_updates{0};
 __attribute__((used)) std::atomic<DWORD> ac2_output_width_bits{0}, ac2_output_height_bits{0};
 #ifdef AC2_HIGH_REFRESH
 [[maybe_unused]] __attribute__((used)) std::uintptr_t ac2_game_frame_wait;
+[[maybe_unused]] __attribute__((used)) std::uintptr_t ac2_havok_step;
 __attribute__((used)) std::atomic<BYTE> ac2_remove_frame_wait{0};
 static_assert(sizeof(ac2_remove_frame_wait) == 1 && decltype(ac2_remove_frame_wait)::is_always_lock_free);
 #endif
 #ifdef AC2_CONTROLLER_PROMPTS
 [[maybe_unused]] __attribute__((used)) std::uintptr_t ac2_original_pad, ac2_xinput_pad;
+[[maybe_unused]] __attribute__((used)) std::uintptr_t ac2_enum_devices_resume, ac2_profiles_update_resume;
 #endif
 }
 
@@ -935,6 +948,198 @@ extern "C" __attribute__((naked)) void ac2_prepare_world_marker() {
 }
 
 #ifdef AC2_HIGH_REFRESH
+bool physics_step_installed{};
+bool experimental_unlocked_physics{};
+const BYTE* fixed_physics_override{};
+std::atomic<std::uint64_t> physics_sample{};
+std::atomic<std::uint64_t> cloth_step_sample{}, soft_body_step_sample{};
+std::atomic<std::uint32_t> hinge_damping_sample{};
+std::atomic<std::uint32_t> deformable_damping_sample{};
+std::uintptr_t cloth_component_type{};
+constexpr float secondary_physics_step = 0.03333299979567528f;
+constexpr float reference_game_step = 1.f / 60.f;
+
+bool use_unlocked_timing() noexcept {
+    return ac2_remove_frame_wait.load(std::memory_order_relaxed) && !*fixed_physics_override;
+}
+
+constexpr float secondary_step(float game_delta, bool unlocked) noexcept {
+    if (!unlocked || !(game_delta >= 1.f / 480.f && game_delta < reference_game_step)) {
+        return secondary_physics_step;
+    }
+    // Preserve the solver's existing 60 FPS calibration.
+    return secondary_physics_step * (game_delta / reference_game_step);
+}
+
+double hinge_retention(double stock_retention, float delta, bool unlocked) noexcept {
+    if (!unlocked || !(delta >= 1.f / 480.f && delta < reference_game_step) ||
+        !(stock_retention > 0.0 && stock_retention < 1.0)) {
+        return stock_retention;
+    }
+    return std::pow(stock_retention, delta / reference_game_step);
+}
+
+float deformable_damping(float loss, float step) noexcept {
+    if (!(loss > 0.f && loss < 1.f && step > 0.f && step < secondary_physics_step)) return loss;
+    return static_cast<float>(-std::expm1(std::log1p(-static_cast<double>(loss)) *
+                                         (step / secondary_physics_step)));
+}
+
+extern "C" __attribute__((used, force_align_arg_pointer)) float ac2_deformable_damping(
+    float loss, float step) noexcept {
+    if (!use_unlocked_timing()) return loss;
+    const auto corrected = deformable_damping(loss, step);
+    if (loss != corrected) deformable_damping_sample.fetch_add(1, std::memory_order_relaxed);
+    return corrected;
+}
+
+// At each site EAX points to the material and EBX to the original argument frame.
+#define AC2_DAMPING_CALL(offset) \
+        "movl " #offset "(%eax), %ecx\n\t" \
+        "movl %ecx, (%esp)\n\t" \
+        "movl 8(%ebx), %ecx\n\t" \
+        "movl %ecx, 4(%esp)\n\t" \
+        "call _ac2_deformable_damping\n\t"
+#define AC2_DAMPING_SAVE \
+        "pushfl\n\tpushal\n\tmovl %esp, %ebp\n\tandl $-16, %esp\n\tsubl $528, %esp\n\t" \
+        "fxsave 16(%esp)\n\tfninit\n\t"
+#define AC2_DAMPING_RETURN \
+        "movl %ebp, %esp\n\tpopal\n\tpopfl\n\tret\n\t"
+
+extern "C" __attribute__((naked)) void ac2_soft_body_damping_hook() {
+    __asm__ volatile(
+        AC2_DAMPING_SAVE
+        AC2_DAMPING_CALL(24)
+        "fstps 8(%esp)\n\tmovl 28(%ebp), %eax\n\t"
+        AC2_DAMPING_CALL(28)
+        "fstps 12(%esp)\n\tfxrstor 16(%esp)\n\t"
+        "movss 8(%esp), %xmm0\n\tmovss 12(%esp), %xmm6\n\t"
+        AC2_DAMPING_RETURN);
+}
+
+extern "C" __attribute__((naked)) void ac2_cloth_vertical_damping_hook() {
+    __asm__ volatile(
+        AC2_DAMPING_SAVE
+        AC2_DAMPING_CALL(24)
+        "fstps 8(%esp)\n\tfxrstor 16(%esp)\n\tmovss 8(%esp), %xmm4\n\t"
+        AC2_DAMPING_RETURN);
+}
+
+extern "C" __attribute__((naked)) void ac2_cloth_opposite_damping_hook() {
+    __asm__ volatile(
+        AC2_DAMPING_SAVE
+        AC2_DAMPING_CALL(28)
+        "fstps 8(%esp)\n\tfxrstor 16(%esp)\n\tmovss 8(%esp), %xmm0\n\t"
+        AC2_DAMPING_RETURN);
+}
+
+#undef AC2_DAMPING_SAVE
+#undef AC2_DAMPING_CALL
+#undef AC2_DAMPING_RETURN
+
+extern "C" __attribute__((used, fastcall, force_align_arg_pointer)) float ac2_deformable_body_step(
+    const BYTE* component, BYTE* instance) noexcept {
+    const auto* entity = *reinterpret_cast<BYTE* const*>(component + 8);
+    const auto* world = entity ? *reinterpret_cast<BYTE* const*>(entity + 0x6c) : nullptr;
+    const float delta = world ? *reinterpret_cast<const float*>(world + 0x5d8) : 0.f;
+    const float step = secondary_step(delta, use_unlocked_timing());
+    const bool is_cloth = *reinterpret_cast<const std::uintptr_t*>(component) == cloth_component_type;
+    if (is_cloth && step != secondary_physics_step) {
+        const float ratio = secondary_physics_step / step;
+        for (const auto offset : {0xd8, 0xdc, 0xe0}) {
+            *reinterpret_cast<float*>(instance + offset) *= ratio;
+        }
+    }
+    auto& sample = is_cloth ? cloth_step_sample : soft_body_step_sample;
+    const DWORD incoming = delta > 0.f && delta < .065535f ? static_cast<DWORD>(delta * 1e6f) : 0;
+    sample.store(incoming | (static_cast<std::uint64_t>(step * 1e6f) << 16), std::memory_order_relaxed);
+    return step;
+}
+
+extern "C" __attribute__((naked)) void ac2_deformable_step_hook() {
+    __asm__ volatile(
+        "pushfl\n\t"
+        "pushal\n\t"
+        "movl %esp, %ebp\n\t"
+        "andl $-16, %esp\n\t"
+        "subl $528, %esp\n\t"
+        "fxsave 16(%esp)\n\t"
+        "fninit\n\t"
+        "movl %esi, %ecx\n\t"
+        "movl %eax, %edx\n\t"
+        "call @ac2_deformable_body_step@8\n\t"
+        "fstps (%esp)\n\t"
+        "fxrstor 16(%esp)\n\t"
+        "movss (%esp), %xmm0\n\t"
+        "movl %ebp, %esp\n\t"
+        "popal\n\t"
+        "popfl\n\t"
+        "ret\n\t");
+}
+
+extern "C" __attribute__((used, force_align_arg_pointer)) double ac2_hinge_retention(
+    double stock_retention, float step) noexcept {
+    const double corrected = hinge_retention(stock_retention, step, use_unlocked_timing());
+    if (stock_retention != corrected) hinge_damping_sample.fetch_add(1, std::memory_order_relaxed);
+    return corrected;
+}
+
+extern "C" __attribute__((naked)) void ac2_hinge_damping_hook() {
+    __asm__ volatile(
+        "pushfl\n\t"
+        "pushal\n\t"
+        "movl %esp, %ebp\n\t"
+        "andl $-16, %esp\n\t"
+        "subl $528, %esp\n\t"
+        "fxsave 16(%esp)\n\t"
+        "fninit\n\t"
+        "subsd %xmm1, %xmm2\n\t"
+        "movsd %xmm2, (%esp)\n\t"
+        "movl 20(%ebx), %eax\n\t"
+        "movl %eax, 8(%esp)\n\t"
+        "call _ac2_hinge_retention\n\t"
+        "fstpl (%esp)\n\t"
+        "fxrstor 16(%esp)\n\t"
+        "movlpd (%esp), %xmm2\n\t"
+        "mulsd %xmm0, %xmm2\n\t"
+        "movl %ebp, %esp\n\t"
+        "popal\n\t"
+        "popfl\n\t"
+        "ret\n\t");
+}
+
+constexpr float corrected_physics_delta(float game_delta, float stock_delta, bool enabled) noexcept {
+    if (!enabled || !(game_delta > 0.0f && game_delta <= 1.0f)) {
+        return stock_delta;
+    }
+    // Keep Havok's existing maximum step on slow frames and after a stall.
+    return std::min(game_delta, 0.05f);
+}
+
+extern "C" __attribute__((used, fastcall, force_align_arg_pointer)) int ac2_step_physics(
+    void* world, BYTE* physics, float stock_delta, float game_delta) noexcept {
+    const bool enabled = use_unlocked_timing();
+    const float step = corrected_physics_delta(game_delta, stock_delta, enabled);
+    // Anvil publishes this field for the remainder of its physics update.
+    std::memcpy(physics + 0x878, &step, sizeof(step));
+    const auto micros = [](float seconds) -> std::uint64_t {
+        return seconds > 0 && seconds < 0.065535f ? static_cast<unsigned>(seconds * 1000000.0f + 0.5f) : 0;
+    };
+    physics_sample.store(micros(game_delta) | (micros(stock_delta) << 16) | (micros(step) << 32),
+                         std::memory_order_relaxed);
+    using Step = int (__attribute__((thiscall)) *)(void*, float);
+    return reinterpret_cast<Step>(ac2_havok_step)(world, step);
+}
+
+extern "C" __attribute__((naked)) void ac2_physics_step() {
+    __asm__ volatile(
+        "movl %esi, %edx\n\t"  // ECX is already the world. ESI is Anvil's physics manager.
+        "pushl 8(%ebp)\n\t"    // Raw simulation delta from Physic::PhysicUpdate.
+        "pushl 8(%esp)\n\t"    // Original, averaged step sent to Havok.
+        "call @ac2_step_physics@16\n\t"
+        "ret $4\n\t");
+}
+
 extern "C" __attribute__((naked)) void ac2_frame_wait() {
     __asm__ volatile(
         "cmpb $0, _ac2_remove_frame_wait\n\t"
@@ -943,7 +1148,7 @@ extern "C" __attribute__((naked)) void ac2_frame_wait() {
         "1: ret\n\t");
 }
 
-void update_frame_wait(IDirect3DDevice9* device, const D3DPRESENT_PARAMETERS& parameters, UINT id, UINT frame) {
+UINT update_frame_wait(IDirect3DDevice9* device, const D3DPRESENT_PARAMETERS& parameters, UINT id, UINT frame) {
     UINT refresh = parameters.FullScreen_RefreshRateInHz;
     if (refresh == 0) {
         D3DDISPLAYMODE mode{};
@@ -951,8 +1156,9 @@ void update_frame_wait(IDirect3DDevice9* device, const D3DPRESENT_PARAMETERS& pa
             refresh = mode.RefreshRate;
         }
     }
-    ac2_remove_frame_wait = refresh > 60;
+    ac2_remove_frame_wait = physics_step_installed && experimental_unlocked_physics && refresh > 60;
     trace("frame_wait_mode", id, frame, 0, 0, 0, 0, refresh, ac2_remove_frame_wait.load());
+    return refresh;
 }
 #endif
 
@@ -1111,26 +1317,144 @@ decltype(&XInputGetState) original_pad_state;
 decltype(&XInputSetState) original_pad_vibration;
 decltype(&XInputGetCapabilities) original_pad_capabilities;
 
+using HeapTagFn = void* (__cdecl *)(size_t, size_t, DWORD);
+using PadXenonCtorFn = void* (__attribute__((thiscall)) *)(void*, DWORD);
+using ProfilesRegisterDeviceFn = void (__attribute__((thiscall)) *)(void*, void*, DWORD, const wchar_t*, DWORD, DWORD);
+using InputSetSelectedSlotFn = void (__attribute__((thiscall)) *)(void*, DWORD);
+
+HeapTagFn ac2_heap_tag;
+void*** ac2_heap_mgr_ptr;
+const DWORD* ac2_heap_tag_param;
+PadXenonCtorFn ac2_pad_xenon_ctor;
+ProfilesRegisterDeviceFn ac2_register_device;
+InputSetSelectedSlotFn ac2_original_set_selected_slot;
+
+std::mutex ac2_switcher_lock;
+LiveInputSwitcher ac2_input_switcher;
+std::atomic<DWORD> ac2_input_mode_generation{0};
+std::atomic<ULONGLONG> ac2_last_profiles_tick{0};
+#ifdef AC2_COOP
+std::atomic<bool> ac2_coop_lobby_active{false};
+#endif
+
+class FreshKbmDetector {
+public:
+    bool poll(bool focused, bool coop_open) {
+        if (!focused) {
+            previously_focused_ = false;
+            return false;
+        }
+        const auto down = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+        const bool ctrl = down(VK_CONTROL);
+        const bool alt = down(VK_MENU);
+        const bool shift = down(VK_SHIFT);
+        const bool snapshot_only = !previously_focused_;
+        previously_focused_ = true;
+
+        bool fresh = false;
+        for (int vk : tracked_keys()) {
+            const bool is_down = down(vk);
+            const bool edge = is_down && !previous_[static_cast<unsigned>(vk)];
+            previous_[static_cast<unsigned>(vk)] = is_down;
+            if (snapshot_only || !edge) continue;
+            // Ignore patch hotkeys (Ctrl+Alt+F11, Ctrl+Alt+F8), Alt+Tab / Steam Overlay Shift+Tab,
+            // and co-op lobby keys while the lobby overlay is open.
+            if (ctrl && alt && (vk == VK_F11 || vk == VK_F8)) continue;
+            if (vk == VK_TAB && (alt || shift)) continue;
+            if (coop_open && (vk == VK_F7 || vk == VK_F8 || vk == VK_F9 || vk == VK_F10)) continue;
+            fresh = true;
+        }
+        return fresh;
+    }
+
+private:
+    static const std::array<int, 108>& tracked_keys() {
+        static constexpr std::array<int, 108> keys = {
+            // Mouse buttons (never cursor deltas — AC2 warps the pointer via SetCursorPos).
+            VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+            // Navigation / editing / control keys (excluding modifier-only, Win, locks, PrintScreen, media/volume).
+            VK_BACK, VK_TAB, VK_RETURN, VK_ESCAPE, VK_SPACE,
+            VK_PRIOR, VK_NEXT, VK_END, VK_HOME, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN,
+            VK_INSERT, VK_DELETE,
+            // Digits 0..9
+            '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+            // Letters A..Z
+            'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M',
+            'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
+            // Numpad
+            VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4,
+            VK_NUMPAD5, VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD9,
+            VK_MULTIPLY, VK_ADD, VK_SEPARATOR, VK_SUBTRACT, VK_DECIMAL, VK_DIVIDE,
+            // Function keys F1..F12
+            VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6,
+            VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12,
+            // OEM punctuation
+            VK_OEM_1, VK_OEM_PLUS, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
+            VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_8, VK_OEM_102,
+        };
+        return keys;
+    }
+
+    std::array<bool, 256> previous_{};
+    bool previously_focused_{};
+};
+
+FreshKbmDetector ac2_kbm_detector;
+
+bool is_process_window_focused() {
+    const HWND foreground = GetForegroundWindow();
+    if (!foreground) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(foreground, &pid);
+    return pid == GetCurrentProcessId();
+}
+
+bool any_physical_controller_connected() {
+    for (DWORD index = 0; index < XUSER_MAX_COUNT; ++index) {
+        if (controller_slot_info(index).connected) return true;
+    }
+    if (original_pad_state) {
+        XINPUT_STATE state{};
+        for (DWORD index = 0; index < XUSER_MAX_COUNT; ++index) {
+            if (original_pad_state(index, &state) == ERROR_SUCCESS) return true;
+        }
+    }
+    return false;
+}
+
 DWORD WINAPI read_gamepad(DWORD slot, XINPUT_STATE* state) {
     const DWORD result = controller_state(slot, state);
-    if (result != ERROR_NOT_FOUND) {
+    if (result == ERROR_SUCCESS) {
+        return result;
+    }
+    if (result != ERROR_NOT_FOUND && !controller_slot_info(slot).dynamic) {
         return result;
     }
     const DWORD native = original_pad_state(slot, state);
     if (native == ERROR_SUCCESS && state) {
         observe_native_controller(slot, *state);
+    } else if (native == ERROR_DEVICE_NOT_CONNECTED) {
+        observe_native_controller_disconnected(slot);
     }
     return native;
 }
 
 DWORD WINAPI gamepad_caps(DWORD slot, DWORD flags, XINPUT_CAPABILITIES* capabilities) {
     const DWORD result = controller_capabilities(slot, flags, capabilities);
-    return result == ERROR_NOT_FOUND ? original_pad_capabilities(slot, flags, capabilities) : result;
+    if (result == ERROR_NOT_FOUND ||
+        (result == ERROR_DEVICE_NOT_CONNECTED && controller_slot_info(slot).dynamic)) {
+        return original_pad_capabilities(slot, flags, capabilities);
+    }
+    return result;
 }
 
 DWORD WINAPI vibrate_gamepad(DWORD slot, XINPUT_VIBRATION* vibration) {
     const DWORD result = controller_vibration(slot, vibration);
-    return result == ERROR_NOT_FOUND ? original_pad_vibration(slot, vibration) : result;
+    if (result == ERROR_NOT_FOUND ||
+        (result == ERROR_DEVICE_NOT_CONNECTED && controller_slot_info(slot).dynamic)) {
+        return original_pad_vibration(slot, vibration);
+    }
+    return result;
 }
 
 extern "C" __attribute__((used)) bool ac2_bind_gamepad(DWORD slot, DWORD product) {
@@ -1160,6 +1484,139 @@ extern "C" __attribute__((naked)) void ac2_route_controller() {
         "jmp *_ac2_xinput_pad\n\t"
         "1: movzwl %ax, %ecx\n\t"
         "jmp *_ac2_original_pad\n\t");
+}
+
+// Runs right after IDirectInput8::EnumDevices finishes in InputProvider::ctor.
+// Ensures slot 0 is dynamic for runtime hot-plug/swap and synthesizes PadXenon(0)
+// on AC2's engine heap when zero gamepads were attached at launch.
+extern "C" __attribute__((used)) void ac2_ensure_virtual_pad(DWORD* provider_data) {
+    enable_dynamic_controller_slot(0);
+    if (!provider_data) return;
+    void* const profiles = reinterpret_cast<void*>(provider_data[1]);
+    if (!profiles || provider_data[2] != 0) {
+        return;
+    }
+    if (!ac2_heap_tag || !ac2_heap_mgr_ptr || !ac2_heap_tag_param ||
+        !ac2_pad_xenon_ctor || !ac2_register_device) {
+        return;
+    }
+    void* const tag = ac2_heap_tag(0x5b0, 0x10, *ac2_heap_tag_param);
+    void** const mgr_slot = *ac2_heap_mgr_ptr;
+    if (!mgr_slot || !*mgr_slot) return;
+    void* const mgr = *mgr_slot;
+    auto* const vtable = *reinterpret_cast<void***>(mgr);
+    if (!vtable || !vtable[1]) return;
+    using HeapAllocFn = void* (__attribute__((thiscall)) *)(void*, DWORD, DWORD, void*, DWORD, DWORD, DWORD, DWORD, DWORD);
+    void* const memory = reinterpret_cast<HeapAllocFn>(vtable[1])(mgr, 2, 0x5b0, tag, 0, 0, 0, 0, 0);
+    if (!memory) return;
+    void* const pad = ac2_pad_xenon_ctor(memory, 0);
+    if (!pad) return;
+    ac2_register_device(profiles, pad, 2, L"Controller (XBOX 360 For Windows)", 0, 0);
+    provider_data[2] += 1;
+    trace("controller_virtual_pad", 0, 0, 0, 0, 0, 0, 0, 1);
+}
+
+extern "C" __attribute__((naked)) void ac2_after_enum_devices() {
+    __asm__ volatile(
+        "pushl $4\n\t"
+        "pushl %ecx\n\t"
+        "call *%eax\n\t"
+        "pushfl\n\t"
+        "pushal\n\t"
+        "movl %esp, %ebx\n\t"
+        "andl $-16, %esp\n\t"
+        "subl $12, %esp\n\t"
+        "pushl 4(%esi)\n\t"
+        "call _ac2_ensure_virtual_pad\n\t"
+        "movl %ebx, %esp\n\t"
+        "popal\n\t"
+        "popfl\n\t"
+        "jmp *_ac2_enum_devices_resume\n\t");
+}
+
+void __attribute__((thiscall)) ac2_startup_select_slot(void* input_manager, DWORD slot) {
+    if (slot < 4) {
+        {
+            std::lock_guard lock(ac2_switcher_lock);
+            ac2_input_switcher.remember_kbm_slot(slot);
+        }
+        ac2_original_set_selected_slot(input_manager, slot);
+        return;
+    }
+    if (slot < 8 && input_manager) {
+        const auto* im = static_cast<const BYTE*>(input_manager);
+        const BYTE* provider = nullptr;
+        const BYTE* profiles = nullptr;
+        std::memcpy(&provider, im + 4, sizeof(provider));
+        if (provider) std::memcpy(&profiles, provider + 4, sizeof(profiles));
+        if (profiles) {
+            DWORD kind = 0;
+            std::memcpy(&kind, profiles + 0x59c + slot * 0x218 + 4, sizeof(kind));
+            if (should_skip_startup_pad_select(kind, any_physical_controller_connected())) {
+                trace("controller_startup_skip", 0, 0, slot, kind);
+                return;
+            }
+        }
+    }
+    ac2_original_set_selected_slot(input_manager, slot);
+}
+
+extern "C" __attribute__((used)) void ac2_sync_input_slot(void* profiles) {
+    const ULONGLONG now = GetTickCount64();
+    ac2_last_profiles_tick.store(now, std::memory_order_relaxed);
+    const bool focused = is_process_window_focused();
+    controller_feedback_focus(focused);
+    const ControllerActivity activity = poll_controller_activity();
+    const bool coop_open =
+#ifdef AC2_COOP
+        ac2_coop_lobby_active.load(std::memory_order_relaxed);
+#else
+        false;
+#endif
+    const bool fresh_kbm = ac2_kbm_detector.poll(focused, coop_open);
+    const DWORD held_pad_buttons = active_controller_prompt().pressed;
+    InputSwitchDecision decision{};
+    {
+        std::lock_guard lock(ac2_switcher_lock);
+        decision = ac2_input_switcher.step(profiles, {
+            focused,
+            activity.connected,
+            activity.active_input,
+            held_pad_buttons != 0,
+            activity.just_disconnected,
+            fresh_kbm,
+            now,
+        });
+    }
+    if (decision.silence_feedback) {
+        silence_controller_feedback();
+    }
+    if (decision.outcome != InputSwitchOutcome::None) {
+        ac2_input_mode_generation.fetch_add(1, std::memory_order_release);
+        const long reason = decision.outcome == InputSwitchOutcome::ToController ? 1 :
+                            decision.outcome == InputSwitchOutcome::ExternalChange ? 3 :
+                            decision.from_disconnect ? 2 : 0;
+        trace("input_mode_switch", 0, 0, decision.previous_slot, decision.current_slot,
+              static_cast<long>(activity.family), reason);
+    }
+}
+
+extern "C" __attribute__((naked)) void ac2_before_profiles_update() {
+    __asm__ volatile(
+        "pushl %esi\n\t"
+        "movl %ecx, %esi\n\t"
+        "pushfl\n\t"
+        "pushal\n\t"
+        "movl %esp, %ebx\n\t"
+        "andl $-16, %esp\n\t"
+        "subl $12, %esp\n\t"
+        "pushl %esi\n\t"
+        "call _ac2_sync_input_slot\n\t"
+        "movl %ebx, %esp\n\t"
+        "popal\n\t"
+        "popfl\n\t"
+        "movl 0x594(%esi), %eax\n\t"
+        "jmp *_ac2_profiles_update_resume\n\t");
 }
 
 void apply_controller_routes(const GameImage& image) {
@@ -1195,7 +1652,8 @@ void apply_controller_routes(const GameImage& image) {
         return;
     }
     BYTE edited[5];
-    if (redirect_code(image.base + callback, callback_code, 0xe9, ac2_route_controller, edited)) {
+    const bool routes_ok = redirect_code(image.base + callback, callback_code, 0xe9, ac2_route_controller, edited);
+    if (routes_ok) {
         std::memcpy(table, replacement, sizeof(replacement));
         trace("controller_routes_applied", 0, 0, 0, 0, 0, 0, callback, xinput);
     } else {
@@ -1203,6 +1661,126 @@ void apply_controller_routes(const GameImage& image) {
     }
     DWORD ignored;
     VirtualProtect(table, sizeof(original), protection, &ignored);
+    if (!routes_ok) return;
+
+    // 1. Guaranteed PadXenon(0) synthesis + dynamic hot-plug slot 0 right after EnumDevices.
+    constexpr DWORD enum_block = 0x0108d87a, enum_site = 0x0108d897;
+    constexpr DWORD heap_tag_rva = 0x0109cad0, heap_tag_param_rva = 0x01e3dde8, heap_mgr_rva = 0x01e3a3a4;
+    constexpr DWORD pad_ctor_rva = 0x0108cf50, register_device_rva = 0x0108c730;
+    BYTE enum_code[] = {
+        0x8b, 0x46, 0x04, 0x39, 0x58, 0x04, 0x74, 0x1a, 0x89, 0x58, 0x08, 0x8b,
+        0x46, 0x04, 0x8b, 0x08, 0x8b, 0x11, 0x6a, 0x01, 0x50, 0x8b, 0x42, 0x10,
+        0x68, 0, 0, 0, 0,
+        0x6a, 0x04, 0x51, 0xff, 0xd0, 0x8b, 0x4d, 0xf4,
+    };
+    const DWORD callback_va = static_cast<DWORD>(image.base + 0x0108d410);
+    std::memcpy(enum_code + 25, &callback_va, sizeof(callback_va));
+
+    BYTE alloc_code[] = {
+        0x8b, 0x15, 0, 0, 0, 0,
+        0x52, 0x6a, 0x10, 0x68, 0xb0, 0x05, 0x00, 0x00,
+        0xe8, 0x37, 0xf5, 0x00, 0x00,
+        0x8b, 0x0d, 0, 0, 0, 0,
+        0x8b, 0x09, 0x8b, 0x11, 0x83, 0xc4, 0x0c,
+    };
+    const DWORD tag_param_va = static_cast<DWORD>(image.base + heap_tag_param_rva);
+    const DWORD heap_mgr_va = static_cast<DWORD>(image.base + heap_mgr_rva);
+    std::memcpy(alloc_code + 2, &tag_param_va, sizeof(tag_param_va));
+    std::memcpy(alloc_code + 21, &heap_mgr_va, sizeof(heap_mgr_va));
+
+    BYTE pad_ctor_code[] = {
+        0x55, 0x8b, 0xec, 0x56, 0x8b, 0xf1, 0xe8, 0xa5, 0x5f, 0x02, 0x00,
+        0x8b, 0x45, 0x08, 0x89, 0x86, 0x90, 0x05, 0x00, 0x00,
+        0xc7, 0x06, 0, 0, 0, 0,
+        0x66, 0x0f, 0xef, 0xc0, 0x66, 0x0f,
+    };
+    const DWORD pad_vtable_va = static_cast<DWORD>(image.base + 0x01a33d28);
+    std::memcpy(pad_ctor_code + 22, &pad_vtable_va, sizeof(pad_vtable_va));
+
+    constexpr BYTE register_device_code[] = {
+        0x55, 0x8b, 0xec, 0x53, 0x8b, 0xd9, 0x33, 0xc0, 0x8d, 0x8b, 0x9c, 0x05,
+        0x00, 0x00, 0x8b, 0xff, 0x83, 0x39, 0x00, 0x74, 0x15, 0x83, 0xc0, 0x01,
+    };
+
+    if (image.image_size >= heap_tag_param_rva + sizeof(DWORD) &&
+        image.image_size >= heap_mgr_rva + sizeof(void*) &&
+        matching_code(image, enum_block, enum_code, sizeof(enum_code)) &&
+        matching_code(image, register_pad, alloc_code, sizeof(alloc_code)) &&
+        matching_code(image, pad_ctor_rva, pad_ctor_code, sizeof(pad_ctor_code)) &&
+        matching_code(image, register_device_rva, register_device_code, sizeof(register_device_code))) {
+        ac2_heap_tag = reinterpret_cast<HeapTagFn>(image.base + heap_tag_rva);
+        ac2_heap_tag_param = reinterpret_cast<const DWORD*>(image.base + heap_tag_param_rva);
+        ac2_heap_mgr_ptr = reinterpret_cast<void***>(image.base + heap_mgr_rva);
+        ac2_pad_xenon_ctor = reinterpret_cast<PadXenonCtorFn>(image.base + pad_ctor_rva);
+        ac2_register_device = reinterpret_cast<ProfilesRegisterDeviceFn>(image.base + register_device_rva);
+        ac2_enum_devices_resume = image.base + enum_site + 5;
+        if (redirect_code(image.base + enum_site, enum_code + (enum_site - enum_block), 0xe9,
+                          ac2_after_enum_devices, edited)) {
+            trace("controller_enum_hook_applied", 0, 0, 0, 0, 0, 0, enum_site);
+        } else {
+            trace("controller_enum_hook_skipped", 0, 0, 0, 0, 0, 0, enum_site, GetLastError());
+        }
+    } else {
+        trace("controller_enum_hook_skipped", 0, 0, 0, 0, 0, 0, enum_site);
+    }
+
+    // 2. Startup auto-select gate + real-time KBM <-> Controller switcher.
+    constexpr DWORD im_set_slot_rva = 0x0108cc90, profiles_set_slot_rva = 0x0108aa10;
+    constexpr BYTE im_set_slot_code[] = {
+        0x55, 0x8b, 0xec, 0x8b, 0x49, 0x04, 0x8b, 0x49, 0x04, 0x5d, 0xe9, 0x71, 0xdd, 0xff, 0xff,
+    };
+    constexpr BYTE profiles_set_slot_code[] = {
+        0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x83, 0xf8, 0x08, 0x73, 0x18, 0x8b,
+        0xd0, 0x69, 0xd2, 0x18, 0x02, 0x00, 0x00, 0x83, 0xbc, 0x0a, 0x9c, 0x05,
+        0x00, 0x00, 0x00, 0x74, 0x06, 0x89, 0x81, 0x94, 0x05, 0x00, 0x00, 0x5d,
+    };
+    const bool verified_set_slot =
+        matching_code(image, im_set_slot_rva, im_set_slot_code, sizeof(im_set_slot_code)) &&
+        matching_code(image, profiles_set_slot_rva, profiles_set_slot_code, sizeof(profiles_set_slot_code));
+
+    constexpr DWORD startup_block = 0x00012d4b, startup_call_site = 0x00012d67;
+    BYTE startup_select_code[] = {
+        0x85, 0xc0, 0x74, 0x11,
+        0x8b, 0x0d, 0, 0, 0, 0,
+        0x56, 0xe8, 0x55, 0x9f, 0x07, 0x01,
+        0x83, 0xf8, 0x02, 0x75, 0x0c,
+        0x8b, 0x0d, 0, 0, 0, 0,
+        0x56, 0xe8, 0x24, 0x9f, 0x07, 0x01,
+    };
+    const DWORD input_mgr_va = static_cast<DWORD>(image.base + 0x01e3dbc0);
+    std::memcpy(startup_select_code + 6, &input_mgr_va, sizeof(input_mgr_va));
+    std::memcpy(startup_select_code + 23, &input_mgr_va, sizeof(input_mgr_va));
+    if (verified_set_slot &&
+        matching_code(image, startup_block, startup_select_code, sizeof(startup_select_code))) {
+        ac2_original_set_selected_slot = reinterpret_cast<InputSetSelectedSlotFn>(image.base + im_set_slot_rva);
+        if (redirect_code(image.base + startup_call_site,
+                          startup_select_code + (startup_call_site - startup_block), 0xe8,
+                          ac2_startup_select_slot, edited)) {
+            trace("controller_startup_gate_applied", 0, 0, 0, 0, 0, 0, startup_call_site);
+        } else {
+            trace("controller_startup_gate_skipped", 0, 0, 0, 0, 0, 0, startup_call_site, GetLastError());
+        }
+    } else {
+        trace("controller_startup_gate_skipped", 0, 0, 0, 0, 0, 0, startup_call_site);
+    }
+
+    constexpr DWORD profiles_update_rva = 0x0108afa0;
+    constexpr BYTE profiles_update_code[] = {
+        0x56, 0x8b, 0xf1, 0x8b, 0x86, 0x94, 0x05, 0x00, 0x00, 0x83, 0xf8, 0x04,
+        0x73, 0x26, 0x69, 0xc0, 0x18, 0x02, 0x00, 0x00, 0x8b, 0x8c, 0x30, 0x9c,
+    };
+    if (verified_set_slot &&
+        matching_code(image, profiles_update_rva, profiles_update_code, sizeof(profiles_update_code))) {
+        ac2_profiles_update_resume = image.base + profiles_update_rva + 9;
+        if (redirect_code(image.base + profiles_update_rva, profiles_update_code, 0xe9,
+                          ac2_before_profiles_update, edited)) {
+            trace("input_switcher_applied", 0, 0, 0, 0, 0, 0, profiles_update_rva);
+        } else {
+            trace("input_switcher_skipped", 0, 0, 0, 0, 0, 0, profiles_update_rva, GetLastError());
+        }
+    } else {
+        trace("input_switcher_skipped", 0, 0, 0, 0, 0, 0, profiles_update_rva);
+    }
 }
 
 #endif
@@ -1268,7 +1846,247 @@ void apply_hud_layout(const GameImage& image) {
     apply_hud_anchors(image);
 }
 
+extern "C" __attribute__((naked)) void ac2_fight_regroup_delay() {
+    __asm__ volatile(
+        "lock incl _ac2_fight_regroups\n\t"
+        "flds _ac2_fight_regroup_seconds\n\t"
+        "jmp *_ac2_fight_regroup_resume\n\t");
+}
+
+UINT gameplay_setting(const wchar_t* section, const wchar_t* key, INT fallback) {
+    wchar_t ini[MAX_PATH]{};
+    constexpr wchar_t name[] = L"AC2Gameplay.ini";
+    const DWORD length = GetModuleFileNameW(nullptr, ini, MAX_PATH);
+    if (!length || length >= MAX_PATH) {
+        return fallback;
+    }
+    auto* filename = std::wcsrchr(ini, L'\\');
+    if (!filename || static_cast<size_t>(ini + MAX_PATH - filename - 1) < std::size(name)) {
+        return fallback;
+    }
+    std::wmemcpy(filename + 1, name, std::size(name));
+    return GetPrivateProfileIntW(section, key, fallback, ini);
+}
+
+void apply_fight_regroup(const GameImage& image) {
+    if (gameplay_setting(L"Combat", L"FasterRegroup", 1) != 1) {
+        return;
+    }
+    constexpr DWORD check_site = 0x00802ddb, site = 0x00802e06;
+    constexpr DWORD constant = 0x018a7b34;
+    constexpr BYTE checks[] = {0x83, 0xf8, 0x01, 0x76, 0x37, 0x83, 0xf9, 0x04, 0x76, 0x32, 0x80, 0xbe,
+                               0x88, 0x04, 0, 0, 0, 0x74, 0x29, 0x8d, 0x9e, 0x70, 0x04, 0, 0, 0x8b,
+                               0xcb, 0xe8, 0x85, 0x1d, 0x83, 0xff, 0x84, 0xc0, 0x74, 0x18, 0x8b, 0xce,
+                               0xe8, 0x4a, 0x95, 0xff, 0xff};
+    constexpr BYTE load[] = {0xd9, 0x05};
+    constexpr BYTE resume[] = {0x51, 0x8b, 0xcb, 0xd9, 0x1c, 0x24, 0xe8, 0xe9, 0x1c, 0x83, 0xff};
+    if (image.image_size != 0x2190000 || !matching_code(image, check_site, checks, sizeof(checks)) ||
+        !matching_code(image, site, load, sizeof(load)) || !matching_code(image, site + 6, resume, sizeof(resume))) {
+        trace("combat_regroup_skipped", 0, 0);
+        return;
+    }
+    BYTE original[6];
+    std::memcpy(original, reinterpret_cast<const void*>(image.base + site), sizeof(original));
+    DWORD value_address{};
+    std::memcpy(&value_address, original + 2, sizeof(value_address));
+    if (value_address != image.base + constant || *reinterpret_cast<const float*>(value_address) != 2.0f) {
+        trace("combat_regroup_skipped", 0, 0);
+        return;
+    }
+    ac2_fight_regroup_resume = image.base + site + sizeof(original);
+    BYTE replacement[] = {0xe9, 0, 0, 0, 0, 0x90};
+    const auto delta = reinterpret_cast<std::uintptr_t>(ac2_fight_regroup_delay) - (image.base + site + 5);
+    std::memcpy(replacement + 1, &delta, sizeof(delta));
+    // Only the default FightManager timer for regrouping a large encounter.
+    // Scripted rematching selects a separate timer before this branch.
+    const bool installed = replace_code(image.base + site, original, replacement, sizeof(replacement));
+    trace(installed ? "combat_regroup_applied" : "combat_regroup_skipped", 0, 0);
+}
+
+extern "C" __attribute__((naked)) void ac2_npc_reaction_delay() {
+    __asm__ volatile(
+        "lock incl _ac2_npc_reaction_starts\n\t"
+        "flds _ac2_npc_reaction_seconds\n\t"
+        "ret\n\t");
+}
+
+void apply_npc_reaction_cooldown(const GameImage& image) {
+    const UINT milliseconds = gameplay_setting(L"NPC", L"ReactionCooldownMs", 5000);
+    // Leave enough time between reaction sequences and keep the engine's default as the upper bound.
+    if (milliseconds < 3000 || milliseconds >= 5000 || image.image_size != 0x2190000) return;
+
+    constexpr DWORD sites[] = {0xc10ca0, 0xc10d10, 0xc10d70, 0xc10e00};
+    constexpr DWORD constant = 0x018a7b74;
+    constexpr BYTE timer_args[] = {0x51, 0x8b, 0x49, 0x0c, 0xd9, 0x1c, 0x24, 0x83, 0xc1};
+    BYTE original[] = {0xd9, 0x05, 0, 0, 0, 0};
+    const auto stock_constant = image.base + constant;
+    std::memcpy(original + 2, &stock_constant, sizeof(stock_constant));
+    for (size_t index = 0; index < std::size(sites); ++index) {
+        const auto site = sites[index];
+        const BYTE timer_offset = index < 2 ? 0x58 : 0x78;
+        constexpr DWORD start_timer = 0x00034b00;
+        BYTE timer_call[] = {timer_offset, 0xe8, 0, 0, 0, 0};
+        const DWORD call_delta = start_timer - (site + 21);
+        std::memcpy(timer_call + 2, &call_delta, sizeof(call_delta));
+        if (!matching_code(image, site, original, sizeof(original)) ||
+            !matching_code(image, site + 6, timer_args, sizeof(timer_args)) ||
+            !matching_code(image, site + 15, timer_call, sizeof(timer_call))) {
+            trace("npc_reaction_skipped", 0, 0, 0, 0, 0, 0, site);
+            return;
+        }
+    }
+
+    ac2_npc_reaction_seconds = milliseconds / 1000.f;
+    BYTE replacements[std::size(sites)][sizeof(original)]{};
+    for (size_t index = 0; index < std::size(sites); ++index) {
+        const auto site = image.base + sites[index];
+        auto& replacement = replacements[index];
+        replacement[0] = 0xe8;
+        replacement[5] = 0x90;
+        const auto delta = reinterpret_cast<std::uintptr_t>(ac2_npc_reaction_delay) - (site + 5);
+        std::memcpy(replacement + 1, &delta, sizeof(delta));
+        if (!replace_code(site, original, replacement, sizeof(original))) {
+            trace("npc_reaction_skipped", 0, 0, 0, 0, 0, 0, sites[index], GetLastError());
+            while (index > 0) {
+                --index;
+                replace_code(image.base + sites[index], replacements[index], original, sizeof(original));
+            }
+            return;
+        }
+    }
+    trace("npc_reaction_applied", 0, 0, 5000, milliseconds);
+}
+
+template<size_t Size, class Function>
+bool replace_with_call(const GameImage& image, DWORD site, const BYTE (&original)[Size], Function hook) {
+    static_assert(Size >= 5);
+    BYTE replacement[Size];
+    std::fill(std::begin(replacement), std::end(replacement), 0x90);
+    replacement[0] = 0xe8;
+    const auto delta = reinterpret_cast<std::uintptr_t>(hook) - (image.base + site + 5);
+    std::memcpy(replacement + 1, &delta, sizeof(delta));
+    return replace_code(image.base + site, original, replacement, Size);
+}
+
+extern "C" __attribute__((naked)) void ac2_avoidance_agent_padding() {
+    __asm__ volatile(
+        "pushfl\n\tlock incl _ac2_avoidance_agent_updates\n\tpopfl\n\t"
+        "mulsd _ac2_avoidance_padding, %xmm0\n\t"
+        "cvtsd2ss %xmm0, %xmm0\n\tmovss %xmm0, 32(%esi)\n\tret\n\t");
+}
+
+void apply_avoidance_padding(const GameImage& image) {
+    const UINT percent = gameplay_setting(L"NPC", L"AvoidancePaddingPercent", 100);
+    if (percent <= 100 || percent > 115 || image.image_size != 0x2190000) return;
+    // This path builds the capsule avoidance proxy. Box proxies and collision shapes keep their size.
+    constexpr DWORD site = 0x0038659c;
+    constexpr BYTE before[] = {0xf3, 0x0f, 0x10, 0x51, 0x78, 0xf3, 0x0f, 0x5a, 0xc0, 0x0f, 0x5a, 0xd2,
+                               0xf2, 0x0f, 0x59, 0xc2};
+    constexpr BYTE original[] = {0xf2, 0x0f, 0x5a, 0xc0, 0xf3, 0x0f, 0x11, 0x46, 0x20};
+    constexpr BYTE next[] = {0xf3, 0x0f, 0x10, 0x41, 0x78, 0xf3, 0x0f, 0x10, 0x51, 0x6c};
+    if (!matching_code(image, site - sizeof(before), before, sizeof(before)) ||
+        !matching_code(image, site, original, sizeof(original)) ||
+        !matching_code(image, site + sizeof(original), next, sizeof(next))) {
+        trace("npc_avoidance_skipped", 0, 0);
+        return;
+    }
+    ac2_avoidance_padding = percent / 100.0;
+    const bool installed = replace_with_call(image, site, original, ac2_avoidance_agent_padding);
+    trace(installed ? "npc_avoidance_applied" : "npc_avoidance_skipped", 0, 0, 100, percent);
+}
+
 #ifdef AC2_HIGH_REFRESH
+void apply_deformable_timing(const GameImage& image) {
+    // Both SoftBodyComponent and ClothComponent set the solver step in this routine.
+    constexpr DWORD site = 0x00244cd0, stock = 0x018bc6d4, cloth_vtable = 0x018dccd8;
+    constexpr BYTE before[] = {0x8b, 0x86, 0x14, 1, 0, 0, 0x8b, 0x4b, 8};
+    constexpr BYTE after[] = {0x89, 0x88, 0xcc, 0, 0, 0, 0x8b, 0x96, 0x14, 1, 0, 0, 0xf3, 0x0f, 0x11, 0x42, 0x78};
+    constexpr BYTE world_clock[] = {0x8b, 0x41, 0x6c, 0x85, 0xc0, 0x0f, 0x57, 0xc9, 0x74, 0x0a,
+                                    0xf3, 0x0f, 0x10, 0x80, 0xd8, 5, 0, 0};
+    BYTE original[] = {0xf3, 0x0f, 0x10, 0x05, 0, 0, 0, 0};
+    const auto operand = image.base + stock;
+    std::memcpy(original + 4, &operand, sizeof(operand));
+    if (!matching_code(image, site - sizeof(before), before, sizeof(before)) ||
+        !matching_code(image, site, original, sizeof(original)) ||
+        !matching_code(image, site + sizeof(original), after, sizeof(after)) ||
+        !matching_code(image, 0x0098ac42, world_clock, sizeof(world_clock)) ||
+        *reinterpret_cast<const float*>(operand) != secondary_physics_step) {
+        trace("deformable_timing_skipped", 0, 0);
+        return;
+    }
+    cloth_component_type = image.base + cloth_vtable;
+    const bool installed = replace_with_call(image, site, original, ac2_deformable_step_hook);
+    trace(installed ? "deformable_timing_applied" : "deformable_timing_skipped", 0, 0);
+    if (!installed) return;
+
+    constexpr DWORD soft_site = 0x002e5236, cloth_site = 0x004acb71, cloth_other_site = 0x004acb8e;
+    constexpr BYTE soft_load[] = {0xf3, 0x0f, 0x10, 0x40, 0x18, 0xf3, 0x0f, 0x10, 0x70, 0x1c};
+    constexpr BYTE cloth_load[] = {0xf3, 0x0f, 0x10, 0x60, 0x18};
+    constexpr BYTE cloth_other_load[] = {0xf3, 0x0f, 0x10, 0x40, 0x1c};
+    if (matching_code(image, soft_site, soft_load, sizeof(soft_load)) &&
+        replace_with_call(image, soft_site, soft_load, ac2_soft_body_damping_hook)) {
+        trace("soft_body_damping_applied", 0, 0);
+    }
+    BYTE cloth_replacement[5], cloth_other_replacement[5];
+    if (!matching_code(image, cloth_site, cloth_load, sizeof(cloth_load)) ||
+        !matching_code(image, cloth_other_site, cloth_other_load, sizeof(cloth_other_load)) ||
+        !redirect_code(image.base + cloth_site, cloth_load, 0xe8, ac2_cloth_vertical_damping_hook,
+                       cloth_replacement)) {
+        trace("cloth_damping_skipped", 0, 0);
+        return;
+    }
+    if (!redirect_code(image.base + cloth_other_site, cloth_other_load, 0xe8, ac2_cloth_opposite_damping_hook,
+                       cloth_other_replacement)) {
+        replace_code(image.base + cloth_site, cloth_replacement, cloth_load, sizeof(cloth_load));
+        trace("cloth_damping_skipped", 0, 0);
+        return;
+    }
+    trace("cloth_damping_applied", 0, 0);
+}
+
+void apply_hinge_timing(const GameImage& image) {
+    constexpr DWORD site = 0x003f77aa;
+    constexpr BYTE before[] = {0x0f, 0x5a, 0xc9, 0xf3, 0x0f, 0x5a, 0xc0};
+    constexpr BYTE original[] = {0xf2, 0x0f, 0x5c, 0xd1, 0xf2, 0x0f, 0x59, 0xd0};
+    constexpr BYTE after[] = {0x66, 0x0f, 0x5a, 0xc2, 0xf3, 0x0f, 0x11, 0x86, 0xf4, 0, 0, 0};
+    if (!matching_code(image, site - sizeof(before), before, sizeof(before)) ||
+        !matching_code(image, site, original, sizeof(original)) ||
+        !matching_code(image, site + sizeof(original), after, sizeof(after))) {
+        trace("hinge_timing_skipped", 0, 0);
+        return;
+    }
+    const bool installed = replace_with_call(image, site, original, ac2_hinge_damping_hook);
+    trace(installed ? "hinge_timing_applied" : "hinge_timing_skipped", 0, 0);
+}
+
+bool apply_physics_step(const GameImage& image) {
+    constexpr DWORD site = 0x00063f05, target = 0x014d0980;
+    constexpr DWORD fixed_mode = 0x01e10c20;
+    constexpr BYTE call[] = {0xe8, 0x76, 0xca, 0x46, 0x01};
+    constexpr BYTE caller[] = {0xf3, 0x0f, 0x11, 0x86, 0x78, 0x08, 0, 0, 0xd9, 0x86, 0x78, 0x08, 0, 0,
+                               0x51, 0x8b, 0x0e, 0xd9, 0x1c, 0x24};
+    constexpr BYTE entry[] = {0x51, 0x56, 0x8b, 0xf1, 0xe8, 0xc7, 0xf5, 0xff, 0xff};
+    constexpr BYTE real_time_arg[] = {0xf3, 0x0f, 0x10, 0x4d, 0x08};
+    constexpr BYTE fixed_mode_operation[] = {0x80, 0x3d};
+    if (image.image_size != 0x2190000 ||
+        !matching_code(image, site, call, sizeof(call)) ||
+        !matching_code(image, site - sizeof(caller), caller, sizeof(caller)) ||
+        !matching_code(image, target, entry, sizeof(entry)) ||
+        !matching_code(image, 0x00063d06, real_time_arg, sizeof(real_time_arg)) ||
+        !matching_code(image, 0x00063ce1, fixed_mode_operation, sizeof(fixed_mode_operation))) {
+        return false;
+    }
+    DWORD fixed_mode_address{};
+    std::memcpy(&fixed_mode_address, reinterpret_cast<const void*>(image.base + 0x00063ce3), sizeof(DWORD));
+    if (fixed_mode_address != image.base + fixed_mode) {
+        return false;
+    }
+    fixed_physics_override = reinterpret_cast<const BYTE*>(fixed_mode_address);
+    ac2_havok_step = image.base + target;
+    BYTE replacement[5];
+    return redirect_code(image.base + site, call, 0xe8, ac2_physics_step, replacement);
+}
+
 void apply_frame_wait(const GameImage& image) {
     constexpr DWORD limit = 0x011d4e8b, wait_call = 0x011d4e98, wait = 0x01061f00;
     constexpr BYTE limit_code[] = {0x83, 0xf8, 0x10, 0x73, 0x10, 0xb9, 0x10, 0, 0, 0,
@@ -1279,13 +2097,24 @@ void apply_frame_wait(const GameImage& image) {
         trace("frame_wait_skipped", 0, 0);
         return;
     }
+    physics_step_installed = apply_physics_step(image);
+    trace(physics_step_installed ? "physics_step_applied" : "physics_step_skipped", 0, 0);
+    if (!physics_step_installed) {
+        return;
+    }
+    experimental_unlocked_physics = gameplay_setting(L"Physics", L"ExperimentalUnlocked", 0) == 1;
     ac2_game_frame_wait = image.base + wait;
     BYTE replacement[5];
     if (!redirect_code(image.base + wait_call, limit_code + wait_call - limit, 0xe8, ac2_frame_wait, replacement)) {
+        physics_step_installed = false;
         trace("frame_wait_skipped", 0, 0, 0, 0, 0, 0, wait_call, GetLastError());
         return;
     }
     trace("frame_wait_applied", 0, 0, 0, 0, 0, 0, wait_call);
+    if (experimental_unlocked_physics && gameplay_setting(L"Physics", L"DeformableTiming", 1) == 1) {
+        apply_deformable_timing(image);
+        apply_hinge_timing(image);
+    }
 }
 #endif
 
@@ -1325,6 +2154,9 @@ void apply_native_view() {
         }
         trace("native_view_applied", 0, 0, 0, 0, 0, 0, viewport_site, camera_site);
         apply_hud_layout(image);
+        apply_fight_regroup(image);
+        apply_npc_reaction_cooldown(image);
+        apply_avoidance_padding(image);
 #ifdef AC2_HIGH_REFRESH
         apply_frame_wait(image);
 #endif
@@ -1445,6 +2277,60 @@ LONGLONG counter() {
     return ticks.QuadPart;
 }
 
+#ifdef AC2_HIGH_REFRESH
+class GameplayFramePacer {
+public:
+    ~GameplayFramePacer() {
+        if (timer_) CloseHandle(timer_);
+    }
+
+    void reset(UINT refresh, UINT presentation_interval, UINT device, UINT frame) noexcept {
+        interval_ = 0;
+        last_frame_ = 0;
+        const bool vsync_limits_cadence = refresh && refresh <= 60 && presentation_interval != D3DPRESENT_INTERVAL_IMMEDIATE;
+        if (!physics_step_installed || experimental_unlocked_physics || vsync_limits_cadence) {
+            return;
+        }
+        LARGE_INTEGER frequency{};
+        if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart < 60) return;
+        if (!timer_) {
+            constexpr DWORD high_resolution = 0x00000002;
+            timer_ = CreateWaitableTimerExW(nullptr, nullptr, high_resolution, TIMER_MODIFY_STATE | SYNCHRONIZE);
+        }
+        if (!timer_) {
+            trace("physics_pacer_unavailable", device, frame, 0, 0, 0, 0, GetLastError());
+            return;
+        }
+        frequency_ = frequency.QuadPart;
+        interval_ = (frequency_ + 59) / 60;
+        trace("physics_pacer_enabled", device, frame, 60, refresh);
+    }
+
+    void wait() noexcept {
+        if (!interval_) return;
+        auto now = counter();
+        const auto due = last_frame_ + interval_;
+        if (last_frame_ && now < due) {
+            LARGE_INTEGER delay{};
+            delay.QuadPart = -((due - now) * 10'000'000 + frequency_ - 1) / frequency_;
+            if (!SetWaitableTimer(timer_, &delay, 0, nullptr, nullptr, FALSE) ||
+                WaitForSingleObject(timer_, 100) != WAIT_OBJECT_0) {
+                // The original Anvil frame wait is still enabled.
+                interval_ = 0;
+                return;
+            }
+            now = counter();
+        }
+        // Base the next deadline on this frame, including after loading stalls.
+        last_frame_ = now;
+    }
+
+private:
+    HANDLE timer_{};
+    LONGLONG frequency_{}, interval_{}, last_frame_{};
+};
+#endif
+
 double microseconds(LONGLONG ticks) {
     static const double per_tick = [] {
         LARGE_INTEGER frequency;
@@ -1563,7 +2449,8 @@ public:
         trace_parameters("create_device", parameters);
         trace_backbuffer("backbuffer", 0);
 #ifdef AC2_HIGH_REFRESH
-        update_frame_wait(real_, parameters, id_, 0);
+        const auto refresh = update_frame_wait(real_, parameters, id_, 0);
+        frame_pacer_.reset(refresh, parameters.PresentationInterval, id_, 0);
 #endif
     }
 
@@ -1611,6 +2498,9 @@ public:
             for (auto* texture : notice_textures_) {
                 if (texture) texture->Release();
             }
+#ifdef AC2_COOP
+            for (auto* texture : lobby_textures_) if (texture) texture->Release();
+#endif
             if (action_atlas_) action_atlas_->Release();
 #endif
             real_->Release();
@@ -1640,6 +2530,7 @@ public:
 #endif
 #ifdef AC2_HIGH_REFRESH
         ac2_remove_frame_wait = 0;
+        frame_pacer_.reset(60, D3DPRESENT_INTERVAL_ONE, id_, frame_);
 #endif
 #ifdef AC2_LEAN_TRACE
         last_present_ = 0;
@@ -1654,7 +2545,8 @@ public:
             trace_parameters("reset", *parameters);
             trace_backbuffer("backbuffer", frame_);
 #ifdef AC2_HIGH_REFRESH
-            update_frame_wait(real_, *parameters, id_, frame_);
+            const auto refresh = update_frame_wait(real_, *parameters, id_, frame_);
+            frame_pacer_.reset(refresh, parameters->PresentationInterval, id_, frame_);
 #endif
         } else {
             trace("reset_failed", id_, frame_, 0, 0, 0, 0, result);
@@ -1668,6 +2560,15 @@ public:
         const auto image = game_image();
         keyboard_prompts_.update(image.image_size == 35192832 && image.code_size == 25837568 ? image.base : 0);
         controller_feedback_focus(keyboard_prompts_.focused());
+#ifdef AC2_COOP
+        const bool was_open = lobby_.active(), was_linked = lobby_.linked();
+        const bool had_actor = lobby_.have_actor(), had_peer = lobby_.have_peer_actor();
+        lobby_.frame(keyboard_prompts_.focused(), image.base, image.code_rva, image.code_size, image.image_size);
+        if (was_open != lobby_.active()) trace("coop_lobby", id_, frame_, lobby_.active());
+        if (was_linked != lobby_.linked()) trace("coop_peer", id_, frame_, lobby_.linked());
+        if (had_actor != lobby_.have_actor()) trace("coop_local_actor", id_, frame_, lobby_.have_actor());
+        if (had_peer != lobby_.have_peer_actor()) trace("coop_peer_actor", id_, frame_, lobby_.have_peer_actor());
+#endif
         show_prompt_notice();
 #endif
         const UINT frame = frame_.fetch_add(1);
@@ -1679,6 +2580,9 @@ public:
         const bool have_scissor = detailed(frame) &&
             SUCCEEDED(real_->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissor_enabled)) &&
             scissor_enabled && SUCCEEDED(real_->GetScissorRect(&scissor));
+#ifdef AC2_HIGH_REFRESH
+        frame_pacer_.wait();
+#endif
         const LONGLONG begin = counter();
         const LONGLONG previous = last_present_.exchange(begin);
         const HRESULT result = real_->Present(source, destination, window, dirty);
@@ -1696,6 +2600,36 @@ public:
         if (sample) {
             trace("present", id_, frame, 0, 0, 0, result,
                   previous ? microseconds(begin - previous) : 0, microseconds(end - begin));
+#ifdef AC2_NATIVE_VIEW
+            if (const auto regroups = ac2_fight_regroups.exchange(0, std::memory_order_relaxed)) {
+                trace("combat_regroup", id_, frame, regroups, 2000, 1500);
+            }
+            if (const auto starts = ac2_npc_reaction_starts.exchange(0, std::memory_order_relaxed)) {
+                trace("npc_reaction_cooldown", id_, frame, starts, 5000, ac2_npc_reaction_seconds * 1000);
+            }
+            if (const auto agents = ac2_avoidance_agent_updates.exchange(0, std::memory_order_relaxed)) {
+                trace("npc_avoidance_padding", id_, frame, agents, 100, ac2_avoidance_padding * 100);
+            }
+#endif
+#ifdef AC2_HIGH_REFRESH
+            const auto physics = physics_sample.exchange(0, std::memory_order_relaxed);
+            if (physics) {
+                trace("physics_step_us", id_, frame, physics & 0xffff, (physics >> 16) & 0xffff,
+                      (physics >> 32) & 0xffff, ac2_remove_frame_wait.load(std::memory_order_relaxed));
+            }
+            if (const auto cloth = cloth_step_sample.exchange(0, std::memory_order_relaxed)) {
+                trace("cloth_step_us", id_, frame, cloth & 0xffff, cloth >> 16);
+            }
+            if (const auto soft_body = soft_body_step_sample.exchange(0, std::memory_order_relaxed)) {
+                trace("soft_body_step_us", id_, frame, soft_body & 0xffff, soft_body >> 16);
+            }
+            if (const auto hinges = hinge_damping_sample.exchange(0, std::memory_order_relaxed)) {
+                trace("hinge_damping", id_, frame, hinges);
+            }
+            if (const auto damping = deformable_damping_sample.exchange(0, std::memory_order_relaxed)) {
+                trace("deformable_damping", id_, frame, damping);
+            }
+#endif
             const LONGLONG previous_sample = last_sample_.exchange(begin);
             if (previous_sample) {
                 trace("present_rate", id_, frame, 0, 0, 0, 0, SampleInterval,
@@ -2073,12 +3007,33 @@ private:
 
     void show_prompt_notice() {
         const wchar_t* notice = keyboard_prompts_.notice();
-        if (!notice || !keyboard_prompts_.focused() || !rendering_output()) return;
-        auto*& texture = notice_textures_[keyboard_prompts_.enabled()];
-        if (!texture) texture = create_prompt_notice_texture(real_, notice);
+        std::array<IDirect3DTexture9*, 5> notices{};
+        unsigned count = 0;
+#ifdef AC2_COOP
+        if (lobby_.active()) {
+            for (unsigned i=0; i<lobby_textures_.size(); ++i) {
+                const auto& label = lobby_.lines()[i];
+                if (label.empty()) continue;
+                auto*& tile = lobby_textures_[i];
+                if (!tile || label != lobby_labels_[i]) {
+                    if (tile) tile->Release();
+                    tile = create_prompt_notice_texture(real_, label.c_str());
+                    lobby_labels_[i] = label;
+                }
+                if (tile) notices[count++] = tile;
+            }
+        }
+#endif
+        if (!keyboard_prompts_.focused() || (!notice && !count) || !rendering_output()) return;
+        if (notice) {
+            auto*& tile = notice_textures_[keyboard_prompts_.enabled()];
+            if (!tile) tile = create_prompt_notice_texture(real_, notice);
+            if (tile) notices[count++] = tile;
+        }
+        if (!count) return;
         D3DSURFACE_DESC desc{};
         IDirect3DSurface9* backbuffer = nullptr;
-        if (!texture || FAILED(real_->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backbuffer))) return;
+        if (FAILED(real_->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backbuffer))) return;
         const HRESULT dimensions = backbuffer->GetDesc(&desc);
         backbuffer->Release();
         if (FAILED(dimensions) || FAILED(real_->BeginScene())) return;
@@ -2088,7 +3043,7 @@ private:
             const float left = (desc.Width - 256 * scale) * 0.5f - 0.5f;
             const float top = 16 * scale - 0.5f;
             const float right = left + 256 * scale, bottom = top + 32 * scale;
-            const struct { float x, y, z, rhw, u, v; } vertices[] = {
+            struct { float x, y, z, rhw, u, v; } vertices[] = {
                 {left, top, 0, 1, 0, 0}, {right, top, 0, 1, 1, 0},
                 {left, bottom, 0, 1, 0, 1}, {right, bottom, 0, 1, 1, 1},
             };
@@ -2118,8 +3073,11 @@ private:
             real_->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
             real_->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
             real_->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-            real_->SetTexture(0, texture);
-            real_->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, vertices, sizeof(vertices[0]));
+            for (unsigned i=0; i<count; ++i) {
+                real_->SetTexture(0, notices[i]);
+                real_->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, vertices, sizeof(vertices[0]));
+                for (auto& vertex : vertices) vertex.y += 32*scale;
+            }
             state->Apply();
             state->Release();
         }
@@ -2366,6 +3324,11 @@ private:
     HKL action_keyboard_layout_{};
     IDirect3DTexture9* key_textures_[static_cast<unsigned>(PromptButton::Count)][2]{};
     IDirect3DTexture9* notice_textures_[2]{};
+#ifdef AC2_COOP
+    coop::Lobby lobby_;
+    std::array<std::wstring,4> lobby_labels_{};
+    std::array<IDirect3DTexture9*,4> lobby_textures_{};
+#endif
     IDirect3DTexture9* action_atlas_{};
     ControllerFamily action_skin_{};
     std::array<unsigned, 5> action_revisions_{};
@@ -2380,6 +3343,9 @@ private:
     std::atomic<DWORD> last_flat_site_{0};
     std::atomic<LONGLONG> last_present_{0};
     std::atomic<LONGLONG> last_sample_{0};
+#ifdef AC2_HIGH_REFRESH
+    GameplayFramePacer frame_pacer_;
+#endif
 #ifdef AC2_LEAN_TRACE
     LONGLONG frame_periods_[SampleInterval]{};
     UINT frame_period_count_{0};

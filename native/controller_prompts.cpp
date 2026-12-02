@@ -451,7 +451,7 @@ bool update_action_prompt_atlas(IDirect3DTexture9* atlas, IDirect3DTexture9* ori
         {3, 4, PromptButton::North}, {1, 5, PromptButton::North},
         {1, 6, PromptButton::North}, {2, 6, PromptButton::North},
         {2, 5, PromptButton::North}, {3, 5, PromptButton::North},
-        {0, 7, PromptButton::LeftShoulder}, {0, 5, PromptButton::LeftShoulder},
+        {0, 7, PromptButton::LeftShoulder}, {0, 6, PromptButton::LeftShoulder}, {0, 5, PromptButton::LeftShoulder},
     };
     D3DSURFACE_DESC description{};
     if (replacement && FAILED(replacement->GetLevelDesc(0, &description))) return false;

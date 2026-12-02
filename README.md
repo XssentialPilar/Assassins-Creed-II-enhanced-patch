@@ -6,11 +6,20 @@ A community patch for the Windows Steam edition of Assassin’s Creed II. It ada
 
 [Download the latest release](https://github.com/XssentialPilar/Assassins-Creed-II-enhanced-patch/releases/latest) · [Installation](#installation) · [Compatibility](#compatibility)
 
+## What’s new in v1.3.0
+
+- **Uncapped physics fixes.** The optional unlocked mode now gives Havok the measured frame step and adjusts deformable bodies, cloth velocities, and joint damping. High-refresh displays still default to 60 FPS gameplay with the engine's original physics timing.
+- **Automatic input switching.** Keyboard, mouse, and controller activity switch the active input profile and its prompts in gameplay. Controller disconnects return control to keyboard and mouse.
+- **Combat and NPC settings.** Group fights can regroup faster. NPC reaction cooldown and avoidance padding can be tuned in `AC2Gameplay.ini`.
+- **Experimental co-op lobby.** A separate manual download offers two seats, character profile selection, ready states, and position exchange over a private network. Each installation runs its own campaign. [Co-op controls and current scope](docs/coop.md)
+
+[Full changelog](CHANGELOG.md) · [Physics and NPC configuration](docs/gameplay.md)
+
 ## What the patch changes
 
 - **Display and interface.** Gameplay fills the selected resolution. HUD elements retain their proportions, the minimap fills its frame, and the shop and weapon-wheel overlays extend to the screen edges.
 - **Pre-rendered video.** Videos retain their original proportions. Their surrounding backgrounds extend to fill the display.
-- **High refresh rates.** Selecting a refresh rate above 60 Hz removes the game’s internal 60 FPS wait. Your display settings, VSync, and system performance still affect the frame rate you see.
+- **Physics compatibility.** A high-resolution frame pacer keeps the default 60 FPS gameplay cadence on high-refresh displays. Enable `ExperimentalUnlocked=1` and select a display mode above 60 Hz to try the adjusted Havok and deformable timing. The swinging platforms and glider mission still need targeted validation. [Gameplay configuration](docs/gameplay.md)
 - **Controller support.** The patch identifies supported DualShock 3, DualShock 4, DualSense, and Xbox controllers and shows each family's button icons. Each supported button has a pressed state based on the physical input. DualShock 3 uses colored symbols with START and SELECT. DualSense uses monochrome symbols with Create and Options.
 - **Keyboard and mouse prompts.** The Controls menu and gameplay action HUD follow your active bindings as you change them. Keyboard and mouse prompts use anti-aliased keycaps with a translucent dark background and turn white when pressed. Press **Ctrl + Alt + F11** while the game is focused to switch between assigned keys and the original icons.
 - **Gameplay audio.** WASAPI detects the Windows output format, and XAudio2 plays the existing Wwise mix when the device is supported. Exclusive DirectOut supports a manual map with up to 24 driver channels. [Audio outputs and channel mapping](docs/audio-outputs.md)
@@ -31,6 +40,14 @@ Editable SVG artwork is available for all five input families. [Input artwork](a
 
 The patch supports Steam app **33230**, Windows build **1843459**.
 
+| Download | Contents |
+| --- | --- |
+| Windows setup | Versioned installer and its private payload DLL. |
+| Manual Win32 ZIP | Main patch DLLs and documentation. |
+| Manual Co-op Preview ZIP | Same gameplay and input changes, plus the experimental two-seat lobby. Install it separately from the main build. |
+
+[Release downloads and SHA-256 checksums](https://github.com/XssentialPilar/Assassins-Creed-II-enhanced-patch/releases/latest)
+
 ### Windows setup
 
 Extract the entire `-Setup-win-x64.zip` and run the versioned setup executable. Keep `AC2EnhancedPatch.Payload.dll` next to setup in the extracted folder. It contains the patch and the prompt artwork. Setup typically finds your Steam game folder, or you can select it with **Browse**.
@@ -43,7 +60,7 @@ Select **View input prompts** to see the released and pressed states for every i
 
 ### Manual installation
 
-1. Close the game, then download the `-win32.zip` file under **Assets** for the version you want. [All releases](https://github.com/XssentialPilar/Assassins-Creed-II-enhanced-patch/releases)
+1. Close the game, then download the standard `-win32.zip` under **Assets** for the version you want. Use the `-coop.preview-win32.zip` only if you want to test the lobby. [All releases](https://github.com/XssentialPilar/Assassins-Creed-II-enhanced-patch/releases)
 2. In your Steam Library, right-click the game and choose **Manage → Browse local files**. If the folder already contains `d3d9.dll` or `SDL3.dll`, please back up those copies outside the game folder.
 3. Extract `d3d9.dll` and `SDL3.dll` beside `AssassinsCreedIIGame.exe`. Launch through Steam and choose your resolution and refresh rate in the game’s graphics settings.
 
@@ -64,7 +81,7 @@ Close the game, remove the two DLLs you installed from the ZIP, and restore any 
 
 ### PlayStation controllers
 
-Connect the controller before launching the game so the game's device enumeration can find it. Pair DualShock 4, DualSense, and Bluetooth-capable Xbox controllers in Windows Bluetooth settings. For an official DualShock 3, the setup can download and verify DsHidMini, BthPS3, and the Windows Desktop Runtime when needed. After installation, connect the DualShock 3 by USB once to pair it, then select the **SXS** profile in DsHidMini Control App. [DsHidMini installation guide](https://docs.nefarius.at/projects/DsHidMini/v3/How-to-Install/) · [DsHidMini device modes](https://docs.nefarius.at/projects/DsHidMini/v3/HID-Device-Modes-Explained/#sxs)
+Supported pads can be connected before launch or during gameplay. The patch remembers your keyboard profile, switches on input activity, and returns to keyboard and mouse if the active controller disconnects. Pair DualShock 4, DualSense, and Bluetooth-capable Xbox controllers in Windows Bluetooth settings. For an official DualShock 3, the setup can download and verify DsHidMini, BthPS3, and the Windows Desktop Runtime when needed. After installation, connect the DualShock 3 by USB once to pair it, then select the **SXS** profile in DsHidMini Control App. [DsHidMini installation guide](https://docs.nefarius.at/projects/DsHidMini/v3/How-to-Install/) · [DsHidMini device modes](https://docs.nefarius.at/projects/DsHidMini/v3/HID-Device-Modes-Explained/#sxs)
 
 The patch uses the two vibration levels sent by the game. On DualSense, active vibration can add resistance to a pressed trigger. The resistance clears when the trigger is released or the effect ends. [SDL HID trigger report reference](https://github.com/libsdl-org/SDL/blob/release-3.4.16/test/testcontroller.c#L469)
 
@@ -76,7 +93,7 @@ The patch converts the game's vibration levels to two haptic waveforms on DualSe
 
 - **Another mod uses `d3d9.dll`.** Both mods use the same filename in the game directory. Keep a backup and choose which DLL to load.
 - **The controller shows a different family’s icons.** The patch uses the controller identity exposed to Windows. If your input software presents a virtual controller, try letting Windows see the controller directly.
-- **The game stays close to 60 FPS.** Check that the selected refresh rate in the game exceeds 60 Hz. Also check VSync and any frame limit set in the graphics driver or an overlay.
+- **The game stays close to 60 FPS.** This is the default physics compatibility mode. To try uncapped gameplay, choose a display mode above 60 Hz and enable `ExperimentalUnlocked=1` in `AC2Gameplay.ini`. [Gameplay configuration](docs/gameplay.md)
 
 If you encounter a problem, please include the game build, resolution, and refresh rate. For controller reports, please also include the model and connection type. Local diagnostics are available in `%TEMP%\ac2-display-trace-*.csv`. [Report an issue](https://github.com/XssentialPilar/Assassins-Creed-II-enhanced-patch/issues)
 

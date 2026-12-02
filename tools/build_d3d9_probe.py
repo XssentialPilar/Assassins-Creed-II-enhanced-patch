@@ -132,7 +132,9 @@ def compile_movie_shader(out):
 
 
 def build(native_view, fit_video, high_refresh, lean_trace, controller_sdk, resvg=None,
-          experimental_audio=False):
+          experimental_audio=False, coop=False):
+    if coop and not controller_sdk:
+        raise SystemExit('--coop requires --controller-sdk for the two-player input lobby.')
     compiler = shutil.which('i686-w64-mingw32-clang++')
     if not compiler:
         raise SystemExit('Install or add the Win32 LLVM-MinGW compiler to PATH.')
@@ -141,7 +143,7 @@ def build(native_view, fit_video, high_refresh, lean_trace, controller_sdk, resv
     variant = '-'.join(name for enabled, name in (
         (native_view, 'native-view'), (fit_video, 'video-fit'), (high_refresh, 'high-refresh'),
         (lean_trace, 'lean-trace'), (controller_sdk, 'controllers'),
-        (experimental_audio, 'experimental-audio')) if enabled)
+        (experimental_audio, 'experimental-audio'), (coop, 'coop')) if enabled)
     out = ROOT/'build'/(variant or 'd3d9-probe')
     out.mkdir(parents=True, exist_ok=True)
     common = {'QueryInterface', 'AddRef', 'Release'}
@@ -182,6 +184,15 @@ def build(native_view, fit_video, high_refresh, lean_trace, controller_sdk, resv
     audio_libs = ['-lole32', '-lksguid'] if experimental_audio else []
     if experimental_audio:
         options += ['-DAC2_EXPERIMENTAL_AUDIO', str(ROOT/'native/audio_channel_map.cpp')]
+    if coop:
+        coop_sources = [str(ROOT/'native'/f'coop_{name}.cpp') for name in ('session', 'link', 'keys', 'lobby')]
+        coop_bridge_sources = [str(ROOT/'native'/name) for name in ('controller_bridge.cpp', 'dualsense_feedback.cpp')]
+        options += ['-DAC2_COOP', *coop_sources]
+        controller_libs += ['-lws2_32', '-lbcrypt']
+        subprocess.run([compiler, '-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror', '-static',
+                        *controller_options, str(ROOT/'native/coop_smoke.cpp'), *coop_sources,
+                        *coop_bridge_sources, *controller_libs, '-o', str(out/'ac2_coop_smoke.exe')],
+                       cwd=ROOT, check=True)
     subprocess.run([compiler, '-std=c++20', '-O2', '-fno-omit-frame-pointer', '-Wall', '-Wextra', '-Werror',
                     '-shared', '-static', *options,
                     '-I', str(out), str(ROOT/'native/d3d9_probe.cpp'), str(ROOT/'native/d3d9_probe.def'),
@@ -213,7 +224,7 @@ if __name__ == '__main__':
     parser.add_argument('--native-view', action='store_true', help='Enable the audited Steam view correction.')
     parser.add_argument('--fit-video', action='store_true', help='Fit the movie quad and extend its background.')
     parser.add_argument('--high-refresh', action='store_true',
-                        help='Build the native view patch with the experimental high-refresh frame wait change.')
+                        help='Enable 60 FPS physics compatibility and optional unlocked Havok timing.')
     parser.add_argument('--lean-trace', action='store_true',
                         help='Log timing and applied fixes without scanning the render passes.')
     parser.add_argument('--controller-sdk', type=Path, metavar='SDL3_I686_PATH',
@@ -221,6 +232,7 @@ if __name__ == '__main__':
     parser.add_argument('--resvg', type=Path, help='Path to the resvg CLI for rasterizing controller artwork.')
     parser.add_argument('--experimental-audio', action='store_true',
                         help='Include the WASAPI and XAudio2 output bridge for the supported Steam build.')
+    parser.add_argument('--coop', action='store_true', help='Build the opt-in two-player session prototype.')
     args = parser.parse_args()
     build(bool(args.native_view or args.high_refresh or args.controller_sdk), args.fit_video,
-          args.high_refresh, args.lean_trace, args.controller_sdk, args.resvg, args.experimental_audio)
+          args.high_refresh, args.lean_trace, args.controller_sdk, args.resvg, args.experimental_audio, args.coop)

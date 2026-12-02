@@ -18,7 +18,8 @@ LICENSES = (
 )
 PROMPT_ART = tuple(f"assets/prompts/{name}.svg" for name in
                    ("keyboard-mouse", "dualshock-3", "dualshock-4", "xbox", "dualsense"))
-DOCUMENTATION = ("LICENSE", "README.md", "BUILD.md", "THIRD_PARTY.md", "docs/audio-outputs.md", *PROMPT_ART,
+RELEASE_NOTES = ("CHANGELOG.md", "docs/audio-outputs.md", "docs/gameplay.md", "docs/coop.md")
+DOCUMENTATION = ("LICENSE", "README.md", "BUILD.md", "THIRD_PARTY.md", *RELEASE_NOTES, *PROMPT_ART,
                  "assets/prompts/keyboard-mouse.png", *LICENSES)
 
 

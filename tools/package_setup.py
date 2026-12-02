@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from package_release import LICENSES
+from package_release import LICENSES, RELEASE_NOTES
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -34,7 +34,7 @@ def package(version: str, executable: Path, patch: Path) -> None:
     with ZipFile(archive, "w", compression=ZIP_DEFLATED) as release:
         for name, path in binaries.items():
             release.write(path, name)
-        for name in ("README.md", "THIRD_PARTY.md", "docs/audio-outputs.md", *LICENSES):
+        for name in ("README.md", "THIRD_PARTY.md", *RELEASE_NOTES, *LICENSES):
             release.write(ROOT / name, name)
         release.write(ROOT / "LICENSE", "licenses/Enhanced-Patch-MIT.txt")
     with ZipFile(archive) as release:

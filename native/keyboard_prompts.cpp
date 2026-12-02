@@ -238,6 +238,139 @@ UINT keyboard_virtual_key(int binding, HKL layout) {
         layout ? layout : GetKeyboardLayout(0));
 }
 
+void LiveInputSwitcher::remember_kbm_slot(DWORD slot) {
+    if (slot < 4) {
+        last_kbm_slot_ = slot;
+    }
+}
+
+InputSwitchDecision LiveInputSwitcher::step(void* profiles_ptr, const InputSwitchInputs& inputs) {
+    if (!profiles_ptr) return {};
+    auto* const base = static_cast<BYTE*>(profiles_ptr);
+    DWORD selected_slot{};
+    std::memcpy(&selected_slot, base + 0x594, sizeof(selected_slot));
+    if (selected_slot >= ProfileCount) return {};
+
+    const auto slot_device = [base](DWORD index) {
+        DWORD device{};
+        std::memcpy(&device, base + 0x59c + index * ProfileStride, sizeof(device));
+        return device;
+    };
+    const auto slot_kind = [base](DWORD index) {
+        DWORD kind{};
+        std::memcpy(&kind, base + 0x59c + index * ProfileStride + 4, sizeof(kind));
+        return kind;
+    };
+    const auto find_gamepad_slot = [&]() -> DWORD {
+        for (DWORD index = 4; index < ProfileCount; ++index) {
+            if (slot_device(index) && slot_kind(index) == 2) return index;
+        }
+        for (DWORD index = 4; index < ProfileCount; ++index) {
+            if (slot_device(index)) return index;
+        }
+        return InvalidSlot;
+    };
+    const auto find_kbm_slot = [&]() -> DWORD {
+        if (last_kbm_slot_ < 4 && slot_device(last_kbm_slot_)) return last_kbm_slot_;
+        for (DWORD index = 0; index < 4; ++index) {
+            if (slot_device(index)) return index;
+        }
+        return InvalidSlot;
+    };
+    const auto write_slot = [base](DWORD slot) {
+        std::memcpy(base + 0x594, &slot, sizeof(slot));
+    };
+
+    constexpr ULONGLONG ManualCooldownMs = 1500;
+    if (last_observed_slot_ == InvalidSlot) {
+        last_observed_slot_ = selected_slot;
+        if (selected_slot < 4) last_kbm_slot_ = selected_slot;
+    } else if (selected_slot != last_observed_slot_) {
+        const DWORD previous = last_observed_slot_;
+        last_observed_slot_ = selected_slot;
+        if (selected_slot < 4) last_kbm_slot_ = selected_slot;
+        manual_hold_until_ = inputs.now + ManualCooldownMs;
+        return {InputSwitchOutcome::ExternalChange, previous, selected_slot,
+                previous >= 4 && selected_slot < 4, false};
+    }
+
+    if (selected_slot < 4) {
+        last_kbm_slot_ = selected_slot;
+        if (inputs.focused && inputs.controller_active && inputs.now >= manual_hold_until_) {
+            const DWORD pad_slot = find_gamepad_slot();
+            if (pad_slot < ProfileCount) {
+                write_slot(pad_slot);
+                last_observed_slot_ = pad_slot;
+                return {InputSwitchOutcome::ToController, selected_slot, pad_slot, false, false};
+            }
+        }
+        return {InputSwitchOutcome::None, selected_slot, selected_slot, false, false};
+    }
+
+    const bool disconnected = inputs.controller_disconnected && !inputs.controller_connected;
+    const bool kbm_switch = inputs.focused && inputs.kbm_active && !inputs.controller_active &&
+                            !inputs.controller_buttons_held && inputs.now >= manual_hold_until_;
+    if (disconnected || kbm_switch) {
+        const DWORD kbm_slot = find_kbm_slot();
+        if (kbm_slot < 4) {
+            write_slot(kbm_slot);
+            last_observed_slot_ = kbm_slot;
+            return {InputSwitchOutcome::ToKeyboard, selected_slot, kbm_slot, true, disconnected};
+        }
+    }
+    return {InputSwitchOutcome::None, selected_slot, selected_slot, false, false};
+}
+
+KeyboardPrompts::KeyboardPrompts() {
+    for (auto& entry : bindings_) {
+        entry.store(-1, std::memory_order_relaxed);
+    }
+}
+
+void KeyboardPrompts::install_bindings(const KeyBindings& current, bool keyboard) {
+    const HKL current_layout = layout();
+    for (unsigned index = 0; index < current.size(); ++index) {
+        if (bindings_[index].load(std::memory_order_relaxed) == current[index]) continue;
+        bindings_[index].store(current[index], std::memory_order_relaxed);
+        keys_[index] = keyboard_virtual_key(current[index], current_layout);
+    }
+    keyboard_selected_ = keyboard;
+}
+
+void KeyboardPrompts::refresh_pressed_states() {
+    const auto down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+    const bool show_pressed = focused_ && enabled_ && keyboard_selected_;
+    for (unsigned index = 1; index < keys_.size(); ++index) {
+        pressed_[index].store(show_pressed && keys_[index] && down(keys_[index]), std::memory_order_relaxed);
+    }
+}
+
+void KeyboardPrompts::refresh_live(std::uintptr_t image) {
+    if (!initialized_) {
+        update(image);
+        return;
+    }
+    if (!image_ && image && supports_live_keyboard_profiles(image)) {
+        image_ = image;
+    }
+    if (image_) {
+        KeyBindings live;
+        const auto profile = read_live_keyboard_profile(image_, live);
+        if (profile == LiveKeyboardProfile::Keyboard) {
+            have_live_ = true;
+            install_bindings(live, true);
+            refresh_pressed_states();
+        } else if (profile == LiveKeyboardProfile::Other) {
+            have_live_ = true;
+            keyboard_selected_ = false;
+            refresh_pressed_states();
+        }
+        return;
+    }
+    // INI fallback path: force immediate re-check on next update without waiting 500ms.
+    next_read_ = 0;
+}
+
 void KeyboardPrompts::update(std::uintptr_t image) {
     if (!initialized_) {
         initialized_ = true;
@@ -253,14 +386,6 @@ void KeyboardPrompts::update(std::uintptr_t image) {
     }
 
     const ULONGLONG now = GetTickCount64();
-    const auto install_bindings = [&](const KeyBindings& current, bool keyboard) {
-        for (unsigned index = 0; index < current.size(); ++index) {
-            if (bindings_[index].load(std::memory_order_relaxed) == current[index]) continue;
-            bindings_[index].store(current[index], std::memory_order_relaxed);
-            keys_[index] = keyboard_virtual_key(current[index], layout());
-        }
-        keyboard_selected_ = keyboard;
-    };
     KeyBindings live;
     const auto profile = read_live_keyboard_profile(image_, live);
     if (profile == LiveKeyboardProfile::Keyboard) {
@@ -310,10 +435,7 @@ void KeyboardPrompts::update(std::uintptr_t image) {
         }
     }
     shortcut_down_ = shortcut;
-    const bool show_pressed = focused_ && enabled_ && keyboard_selected_;
-    for (unsigned index = 1; index < keys_.size(); ++index) {
-        pressed_[index].store(show_pressed && keys_[index] && down(keys_[index]), std::memory_order_relaxed);
-    }
+    refresh_pressed_states();
 }
 
 int KeyboardPrompts::binding(PromptButton button) const {

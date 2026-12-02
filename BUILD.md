@@ -14,7 +14,7 @@ foreach ($name in 'display', 'view', 'video', 'controller') {
     if ($LASTEXITCODE -ne 0) { throw "Failed test $name" }
 }
 
-$version = '1.2.0'
+$version = '1.3.0'
 $tiles = New-Item -ItemType Directory -Path build/prompt-atlas -Force
 & "$build/ac2_controller_smoke.exe" --render-atlas $tiles.FullName
 if ($LASTEXITCODE -ne 0) { throw 'Failed to export prompt artwork.' }
@@ -27,6 +27,10 @@ Close any exclusive full-screen application if the Direct3D tests cannot create 
 The Steam executable audited for this release has SHA-256 `a4ba454b0e2a9190a42db631574b694cc0dbdcec750106c1b0364b70a6e4d17e`. The patch verifies the expected native instructions before redirecting game code at runtime.
 
 The packaging command writes a ZIP and its SHA-256 file to `dist/`. Use the build that passed testing as the input. GitHub generates the source archives from the tagged commit.
+
+For the opt-in co-op preview, add `--coop` to the controller-enabled build command above. Its output directory adds the suffix `-coop`. Run `ac2_coop_smoke.exe` and the virtual-pad check described in the guide. For a separate manual ZIP, pass `1.3.0-coop.preview` to `package_release.py` and point `--build-dir` at the co-op build. [Two-player session, controls and verification](docs/coop.md)
+
+The `--high-refresh` build defaults to 60 FPS compatibility on the supported Steam executable. Unlocked Havok, cloth, deformable-body, and joint timing remain experimental. The native-view build also supports combat regrouping, NPC reaction cooldown, and avoidance padding. [Physics and NPC settings](docs/gameplay.md)
 
 ## Gameplay audio output
 
